@@ -19,3 +19,9 @@
 .gms-almanac .gma-hits button { text-align: left; }
 .gms-almanac .gma-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .gms-almanac .gma-actions button { flex: 1 1 auto; }
+.gms-almanac .gma-hit { display: flex; gap: 4px; }
+.gms-almanac .gma-hit button:first-child { flex: 1; min-width: 0; }
+.gms-almanac .gma-hit .gma-gm { flex: none; width: auto; padding: 0 8px; }
+/* The GM view of an entry: GM-only paragraphs set apart, as on the site. */
+.gms-almanac-gm .gma-gm-view aside { border-left: 3px solid currentColor; padding-left: 8px; margin: 6px 0; opacity: 0.85; }
+.gms-almanac-gm .gma-gm-view aside::before { content: "GM only: "; font-weight: bold; }

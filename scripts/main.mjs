@@ -10,8 +10,11 @@
  *  - The key goes only to the address it was saved for (keySite, kept beside it in the browser). The address is a
  *    world setting, which other GMs, and anything else that can write world settings, can change: if it changes, the
  *    key stays put until its owner says the new address may have it.
+ *  - Nothing GM-only is written into the world. Foundry sends every journal page's text to every client and hides
+ *    secret blocks and pages only on screen, so the journal holds only what players may see, and the GM reads the rest
+ *    in this window, fetched with their key when asked for.
  */
-import { ID, AlmanacClient, siteBase, sameSite, readState, tableState, journalPages, lookup, when, shiftSeconds } from './core.mjs';
+import { ID, AlmanacClient, siteBase, sameSite, readState, tableState, journalPages, strayGmPages, gmView, lookup, when, shiftSeconds } from './core.mjs';
 
 const E = globalThis.Engine;   // scripts/vendor/engine.js, loaded before this module
 const NAME = "GM's Almanac";
@@ -104,7 +107,7 @@ async function passShifts(n) {
 }
 
 // ---------------------------------------------------------------- the journal
-/** GM: make or update the journal entry that mirrors the Encyclopedia, a page per entry. */
+/** GM: make or update the journal entry that mirrors the Encyclopedia, a page per entry, with only what players may see. */
 async function syncJournal() {
   if (!game.user.isGM) return;
   const enc = await client().get('encyclopedia');
@@ -119,14 +122,42 @@ async function syncJournal() {
   if (plan.create.length) await entry.createEmbeddedDocuments('JournalEntryPage', plan.create, { keepId: true });
   if (plan.update.length) await entry.updateEmbeddedDocuments('JournalEntryPage', plan.update);
   if (plan.remove.length) await entry.deleteEmbeddedDocuments('JournalEntryPage', plan.remove);
-  ui.notifications.info(`${NAME}: ${plan.create.length} new pages, ${plan.update.length} updated, ${plan.remove.length} removed in "${entry.name}".`);
+  ui.notifications.info(`${NAME}: ${plan.create.length} new pages, ${plan.update.length} updated, ${plan.remove.length} removed in "${entry.name}". GM-only entries and notes stay out of the journal: look them up in the Almanac window.`);
   return entry;
+}
+
+/**
+ * GM, once per load: take out what earlier versions wrote into the journal that players' clients could read (GM notes
+ * pages, GM-only entries' pages and secret blocks). Needs no key, so it runs even before the site is set.
+ */
+async function removeGmPages() {
+  if (!leads()) return;
+  const entry = game.journal.get(setting('journal'));
+  if (!entry) return;
+  const pages = entry.pages.filter(p => p.flags?.[ID]?.entryId).map(p => ({ id: p.id, gm: !!p.flags[ID].gm, ownership: p.ownership?.default, content: p.text?.content || '' }));
+  const plan = strayGmPages(pages);
+  if (!plan.remove.length && !plan.update.length) return;
+  if (plan.remove.length) await entry.deleteEmbeddedDocuments('JournalEntryPage', plan.remove);
+  if (plan.update.length) await entry.updateEmbeddedDocuments('JournalEntryPage', plan.update);
+  ui.notifications.info(`${NAME}: took GM-only material out of "${entry.name}" (${plan.remove.length} pages removed, ${plan.update.length} cleaned), as players' Foundry could read it. It is still in GM's Almanac, and the Almanac window shows it to you.`);
+}
+
+/** GM: an entry as the GM sees it, fetched now and shown in this browser only. */
+async function showGmView(entryId) {
+  const view = gmView(await client().get('encyclopedia'), entryId);
+  if (!view) throw new Error('that entry is no longer in the Encyclopedia.');
+  await foundry.applications.api.DialogV2.prompt({
+    window: { title: `${view.name} (GM view)` }, classes: ['gms-almanac-gm'], position: { width: 480 },
+    content: `<div class="gma-gm-view">${view.html}</div>`,
+    ok: { label: 'Close' }, rejectClose: false,
+  });
 }
 
 /** Open the journal page for an Encyclopedia entry, if the journal has been synced. */
 function openEntry(entryId) {
   const entry = game.journal.get(setting('journal'));
   const page = entry?.pages.find(p => p.flags?.[ID]?.entryId === entryId && !p.flags[ID].gm);
+  if (!page && game.user.isGM && hasKey()) return showGmView(entryId).catch(e => ui.notifications.error(`${NAME}: ${e.message}`));
   if (!page) return ui.notifications.warn(`${NAME}: that entry isn't in the journal yet. ${game.user.isGM ? 'Press Sync journal first.' : 'Ask your GM to sync the journal.'}`);
   entry.sheet.render({ force: true, pageId: page.id });
 }
@@ -152,6 +183,7 @@ class AlmanacWindow extends foundry.applications.api.ApplicationV2 {
       refresh: AlmanacWindow.#refresh,
       openSite: AlmanacWindow.#openSite,
       openEntry: AlmanacWindow.#openEntry,
+      gmView: AlmanacWindow.#gmView,
       tick: AlmanacWindow.#tick,
       trustSite: AlmanacWindow.#trustSite,
     },
@@ -189,7 +221,10 @@ class AlmanacWindow extends foundry.applications.api.ApplicationV2 {
     if (entries.length || setting('journal')) {
       const input = h('input', { type: 'search', placeholder: 'Look up a name in the Encyclopedia', 'aria-label': 'Look up a name in the Encyclopedia', value: this.#query });
       const out = h('div', { class: 'gma-hits' });
-      const draw = () => out.replaceChildren(...lookup(entries, this.#query).map(e => h('button', { type: 'button', 'data-action': 'openEntry', 'data-id': e.id }, e.name, e.secret ? ' (GM only)' : '')));
+      const gm = game.user.isGM && !!state;
+      const draw = () => out.replaceChildren(...lookup(entries, this.#query).map(e => h('div', { class: 'gma-hit' },
+        h('button', { type: 'button', 'data-action': e.secret ? 'gmView' : 'openEntry', 'data-id': e.id }, e.name, e.secret ? ' (GM only)' : ''),
+        gm && !e.secret ? h('button', { type: 'button', class: 'gma-gm', 'data-action': 'gmView', 'data-id': e.id, 'data-tooltip': 'GM notes and GM-only paragraphs, shown to you only', 'aria-label': `GM view of ${e.name}` }, 'GM') : null)));
       input.addEventListener('input', () => { this.#query = input.value; draw(); });
       draw();
       if (entries.length) box.append(h('div', { class: 'gma-lookup' }, input, out));
@@ -230,6 +265,7 @@ class AlmanacWindow extends foundry.applications.api.ApplicationV2 {
     if (yes) await game.settings.set(ID, 'keySite', to);
   }
   static #openEntry(event, target) { openEntry(Number(target.dataset.id)); }
+  static #gmView(event, target) { return AlmanacWindow.#guard(() => showGmView(Number(target.dataset.id))); }
   static #tick(event, target) { return AlmanacWindow.#guard(async () => { await client().post('clock_tick', { id: Number(target.dataset.id), by: 1 }); await refresh(true); }); }
 }
 
@@ -257,6 +293,8 @@ Hooks.once('ready', () => {
     passShifts,
     syncJournal,
     openEntry,
+    /** GM, with a key: an entry with its GM notes, in a window on this client only. */
+    showGmView,
     /** Ask the site, as this client's key may: get('clocks'), post('clock_tick', { id, by: 1 }). The key itself is not handed out. */
     get: (action, query) => client().get(action, query),
     post: (action, body) => client().post(action, body),
@@ -264,6 +302,7 @@ Hooks.once('ready', () => {
   // a key saved before the module kept its address: it was for the address the world has now
   if (String(setting('apiKey') || '').trim() && !setting('keySite')) game.settings.set(ID, 'keySite', siteBase(setting('site')));
   restart();
+  removeGmPages().catch(e => console.warn(`${NAME}: ${e.message}`));
   if (setting('openOnLoad') && (hasKey() || setting('table'))) open();
 });
 

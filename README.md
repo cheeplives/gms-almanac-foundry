@@ -6,7 +6,7 @@ the battlemap. The bridge keeps the two in step.
 
 ## Status
 
-**Version 0.1.0 has not been run in a live Foundry world yet.** Its working-out (talking to GM's Almanac, dates,
+**Version 0.2.0 has not been run in a live Foundry world yet.** Its working-out (talking to GM's Almanac, dates,
 the journal's pages) is tested with `npm test`, and against a real GM's Almanac server. The Foundry side
 (`scripts/main.mjs`: the window, settings, chat, journal writes) is written against Foundry 13 and 14's documented
 API but still needs a first run. Until someone has done that, treat it as a preview, and please report what breaks.
@@ -22,10 +22,13 @@ It is not listed on foundryvtt.com. Install it by its manifest address (below).
 - **Time passing is announced**: a chat line with the new date, shift and weather. Optionally Foundry's world time
   moves by the same share of a day, so calendar and lighting modules follow.
 - **The Encyclopedia as a journal** (GM): *Sync journal* makes one journal entry with a page per Encyclopedia entry,
-  and updates it whenever you press it again. Pages keep their ids, so links to them keep working. GM-only entries
-  are pages only the GM can open, GM-only paragraphs become Foundry's secret blocks, and GM notes and connections to
-  GM-only entries go on a separate GM-only page.
-- **Look up a name** (with a key): type in the window, and the entry's journal page opens.
+  and updates it whenever you press it again. Pages keep their ids, so links to them keep working. The journal holds
+  only what every player may see: GM-only entries, GM notes, GM-only paragraphs and GM-only connections are left out,
+  because Foundry sends a journal's whole text to every player's browser and hides secret pages and blocks only on
+  screen.
+- **Look up a name** (with a key): type in the window, and the entry's journal page opens. The GM also gets a *GM*
+  button beside each name, and GM-only entries open the same way: it fetches the entry with its GM notes and GM-only
+  paragraphs and shows it in a window on the GM's screen only, never written into the world.
 
 ## Install
 

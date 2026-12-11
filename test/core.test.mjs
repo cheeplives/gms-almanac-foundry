@@ -1,7 +1,7 @@
 // node --test: core.mjs against a stand-in for GM's Almanac's API, with the real calendar engine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { AlmanacClient, siteBase, sameSite, cleanHtml, readState, tableState, journalPages, lookup, when, shiftSeconds, ID } from '../scripts/core.mjs';
+import { AlmanacClient, siteBase, sameSite, cleanHtml, readState, tableState, journalPages, withoutAsides, withoutSecretBlocks, strayGmPages, gmView, lookup, when, shiftSeconds, ID } from '../scripts/core.mjs';
 
 await import('../scripts/vendor/engine.js');   // a plain script, as Foundry loads it: it leaves globalThis.Engine
 const E = globalThis.Engine;
@@ -70,44 +70,78 @@ test('n shifts are their share of a day in seconds', () => {
   assert.equal(shiftSeconds(3, 24), 10800);
 });
 
-test('the journal has a page per entry, GM things on GM-only pages, and pages keep their ids from one sync to the next', () => {
+test('the journal has a page per entry with only what players may see, and pages keep their ids from one sync to the next', () => {
   let n = 0;
   const newId = () => `id${String(++n).padStart(14, '0')}`;
   const enc = {
     entries: [
-      { id: 1, name: 'Altdorf', category: 'location', aliases: ['The Capital'], notes: '<p>Seat of the Emperor.</p><aside>The cult meets here.</aside>', gm_notes: '<p>Plague in spring</p>', is_secret: false },
+      { id: 1, name: 'Altdorf', category: 'location', aliases: ['The Capital'], notes: '<p>Seat of the Emperor.</p><aside>The cult meets here.</aside><p>Big.</p>', gm_notes: '<p>Plague in spring</p>', is_secret: false },
       { id: 2, name: 'Gunther', category: 'person', notes: '<p>Makes swords.</p>', is_secret: false },
       { id: 3, name: 'Cult of {Change}', notes: '<p>Very secret.</p>', is_secret: true },
     ],
-    relations: [{ from_id: 2, to_id: 1, type_id: 5, note: 'since <1490>', is_secret: false }, { from_id: 3, to_id: 1, type_id: 6, note: null, is_secret: false }, { from_id: 2, to_id: 99, type_id: 5 }],
-    relation_types: [{ id: 5, label: 'Resident of', inverse_label: 'Has resident' }, { id: 6, label: 'Hides in', inverse_label: 'Hides' }, { id: null, label: 'Ally of', inverse_label: '' }],
+    relations: [{ from_id: 2, to_id: 1, type_id: 5, note: 'since <1490>', is_secret: false }, { from_id: 3, to_id: 1, type_id: 6, note: null, is_secret: false },
+      { from_id: 2, to_id: 1, type_id: 7, note: 'informant', is_secret: true }, { from_id: 2, to_id: 99, type_id: 5 }],
+    relation_types: [{ id: 5, label: 'Resident of', inverse_label: 'Has resident' }, { id: 6, label: 'Hides in', inverse_label: 'Hides' }, { id: 7, label: 'Spies on', inverse_label: 'Watched by' }, { id: null, label: 'Ally of', inverse_label: '' }],
   };
   const first = journalPages(enc, [], newId);
   assert.equal(first.update.length, 0);
-  assert.deepEqual(first.create.map(p => p.name), ['Altdorf', 'Altdorf (GM notes)', 'Gunther', 'Cult of {Change}']);
-  const [altdorf, altdorfGm, gunther, cult] = first.create;
+  assert.deepEqual(first.create.map(p => p.name), ['Altdorf', 'Gunther']);
+  const [altdorf, gunther] = first.create;
   assert.equal(altdorf.ownership.default, -1);
-  assert.equal(altdorfGm.ownership.default, 0);
-  assert.equal(cult.ownership.default, 0);
   assert.deepEqual(altdorf.flags[ID], { entryId: 1, gm: false });
-  // players' page: the GM-only paragraph is a Foundry secret block, and nothing names the cult
-  assert.match(altdorf.text.content, /<section class="secret" id="secret-id\d+"><p>The cult meets here\.<\/p><\/section>/);
   assert.ok(altdorf.text.content.includes(`Has resident @UUID[.${gunther._id}]{Gunther}: since &lt;1490&gt;`));
-  assert.ok(!altdorf.text.content.includes('Cult'));
-  assert.ok(!altdorf.text.content.includes('Plague'));
-  assert.ok(altdorfGm.text.content.includes('Plague in spring'));
-  assert.ok(altdorfGm.text.content.includes(`Hides @UUID[.${cult._id}]{Cult of Change}`));
   assert.ok(gunther.text.content.includes(`Resident of @UUID[.${altdorf._id}]{Altdorf}`));
-  assert.ok(cult.text.content.includes(`Hides in @UUID[.${altdorf._id}]{Altdorf}`));
+  // nothing GM-only is anywhere in the world: no GM paragraph, GM notes, GM-only entry or GM-only connection
+  const all = first.create.map(p => p.text.content).join('\n');
+  for (const gm of ['cult meets', 'secret', 'Plague', 'Cult', 'Spies', 'Watched', 'informant', 'aside']) assert.ok(!all.includes(gm), gm);
+  assert.ok(altdorf.text.content.includes('<p>Seat of the Emperor.</p><p>Big.</p>'));
 
-  // again, with Gunther gone and a new entry: the pages there keep their ids, his is removed
-  const existing = first.create.map(p => ({ id: p._id, entryId: p.flags[ID].entryId, gm: p.flags[ID].gm }));
+  // a world synced by an earlier version: its GM notes page and the cult's page go, the rest keep their ids
+  const existing = [...first.create.map(p => ({ id: p._id, entryId: p.flags[ID].entryId, gm: false })), { id: 'oldGm', entryId: 1, gm: true }, { id: 'oldCult', entryId: 3, gm: false }];
   enc.entries = [enc.entries[0], enc.entries[2], { id: 4, name: 'Nuln', notes: '', is_secret: false }];
   const second = journalPages(enc, existing, newId);
-  assert.deepEqual(second.update.map(p => p._id), [altdorf._id, altdorfGm._id, cult._id]);
+  assert.deepEqual(second.update.map(p => p._id), [altdorf._id]);
   assert.deepEqual(second.create.map(p => p.name), ['Nuln']);
-  assert.deepEqual(second.remove, [gunther._id]);
+  assert.deepEqual(second.remove, [gunther._id, 'oldGm', 'oldCult']);
   assert.ok(!second.update[0].text.content.includes('Gunther'));
+});
+
+test('GM-only paragraphs come out whole, nested or not, with whatever follows them kept', () => {
+  assert.equal(withoutAsides('<p>a</p><aside>x<aside>y</aside>z</aside><p>b</p>'), '<p>a</p><p>b</p>');
+  assert.equal(withoutAsides('<aside>never closed<p>c</p>'), '');
+  assert.equal(withoutAsides('</aside><p>d</p>'), '<p>d</p>');
+  assert.equal(withoutAsides(null), '');
+});
+
+test('what earlier versions wrote for the GM is found: GM notes pages, GM-only pages and secret blocks', () => {
+  const plan = strayGmPages([
+    { id: 'a', gm: false, ownership: -1, content: '<p>Open</p>' },
+    { id: 'b', gm: true, ownership: 0, content: '<p>Plague</p>' },
+    { id: 'c', gm: false, ownership: 0, content: '<p>Cult</p>' },
+    { id: 'd', gm: false, ownership: -1, content: '<p>Seat</p><section class="secret" id="secret-x1"><p>The cult meets here.</p></section><p>Big</p>' },
+  ]);
+  assert.deepEqual(plan.remove, ['b', 'c']);
+  assert.deepEqual(plan.update, [{ _id: 'd', 'text.content': '<p>Seat</p><p>Big</p>' }]);
+  assert.deepEqual(strayGmPages([]), { remove: [], update: [] });
+  assert.equal(withoutSecretBlocks('<section class="secret" id="s"><p>x</p></section>y'), 'y');
+});
+
+test('the GM view has the GM notes, GM paragraphs and GM-only connections, cleaned', () => {
+  const enc = {
+    entries: [{ id: 1, name: 'Altdorf', category: 'location', notes: '<p>Seat</p><aside onclick="x()">Cult here<script>1</script></aside>', gm_notes: '<p>Plague</p><img src=x onerror=alert(1)>', is_secret: false },
+      { id: 3, name: 'Cult <b>', notes: '<p>Hidden</p>', is_secret: true }],
+    relations: [{ from_id: 3, to_id: 1, type_id: 6, note: 'below', is_secret: true }],
+    relation_types: [{ id: 6, label: 'Hides in', inverse_label: 'Hides' }],
+  };
+  const v = gmView(enc, 1);
+  assert.equal(v.name, 'Altdorf');
+  assert.ok(v.html.includes('<aside>Cult here</aside>'));
+  assert.ok(v.html.includes('<h2>GM notes</h2><p>Plague</p>'));
+  assert.ok(v.html.includes('Hides Cult &lt;b&gt;: below <em>(GM only)</em>'));
+  assert.ok(!/onerror|onclick|<script|<img/i.test(v.html), v.html);
+  assert.equal(gmView(enc, 3).secret, true);
+  assert.match(gmView(enc, 3).html, /GM-only entry/);
+  assert.equal(gmView(enc, 99), null);
 });
 
 test('the lookup finds an entry by its name or another name, exact matches first', () => {
@@ -143,5 +177,5 @@ test('notes from the site are cleaned to plain formatting before they reach a jo
   const plan = journalPages({ entries: [{ id: 1, name: 'Inn', notes: '<p>Fine</p><img src=x onerror=alert(1)><aside onclick="x()">Cellar<script>1</script></aside>', gm_notes: '<p>GM</p><iframe src="//e.test"></iframe>' }] }, [], (() => { let n = 0; return () => `id${++n}`; })());
   const html = plan.create.map(p => p.text.content).join('\n');
   assert.ok(!/onerror|onclick|<script|<img|<iframe/i.test(html), html);
-  assert.match(html, /<section class="secret" id="secret-id\d+"><p>Cellar<\/p><\/section>/);
+  assert.equal(html, '<p>Fine</p>');
 });
