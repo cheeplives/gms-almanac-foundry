@@ -1,6 +1,6 @@
 {
   "name": "gms-almanac-foundry",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "private": true,
   "description": "GM's Almanac Bridge: a Foundry VTT module that brings a GM's Almanac campaign into Foundry",
   "type": "module",

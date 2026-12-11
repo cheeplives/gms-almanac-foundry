@@ -126,56 +126,108 @@ export function tableState(state) {
 export const shiftSeconds = (n, spd, daySeconds = 86400) => Math.round(n * daySeconds / spd);
 
 const CATEGORIES = { location: 'Location', person: 'Person', item: 'Item', group: 'Group', vehicle: 'Vehicle', quest: 'Quest' };
-/** GM-only paragraphs become Foundry's own secret blocks, which players never see. */
-const asideToSecret = (html, newId) => cleanHtml(html).replace(/<aside>([\s\S]*?)<\/aside>/g, (m, inner) => `<section class="secret" id="secret-${newId()}"><p>${inner}</p></section>`);
 
 /**
- * The Encyclopedia as the pages of one journal entry: a page per entry, and a GM-only page for an entry's GM notes.
- *   enc       the API's `encyclopedia` answer ({ entries, relations, relation_types })
- *   existing  the pages already there: [{ id, entryId, gm }] (from each page's flags)
- *   newId     makes a Foundry document id
- * Returns { create, update, remove }: page data to make (with _id), to change (with _id), and ids of pages whose entry
- * is gone. Pages keep their ids from one sync to the next, so links between them, and links to them from scenes,
- * keep working.
+ * Takes the GM-only paragraphs (<aside>, nested or not) out of cleaned HTML, with everything inside them. Foundry sends
+ * a journal page's whole text to every client that can see the page and hides its secret blocks only on screen, so
+ * anything GM-only has to stay out of the world altogether.
  */
-export function journalPages(enc, existing, newId) {
-  const entries = enc.entries || [], types = new Map((enc.relation_types || []).filter(t => t.id !== null).map(t => [t.id, t]));
-  const names = new Map(entries.map(e => [e.id, e.name]));
-  const have = new Map(), haveGm = new Map();
-  for (const p of existing || []) (p.gm ? haveGm : have).set(p.entryId, p.id);
-  const pageId = new Map(entries.map(e => [e.id, have.get(e.id) || newId()]));
+export function withoutAsides(html) {
+  let depth = 0, out = '';
+  for (const part of String(html ?? '').split(/(<\/?aside>)/)) {
+    if (part === '<aside>') depth++;
+    else if (part === '</aside>') depth = Math.max(0, depth - 1);
+    else if (depth === 0) out += part;
+  }
+  return out;
+}
+
+/** Foundry secret blocks an earlier version wrote into a page, taken out with what they hold. */
+export const withoutSecretBlocks = html => String(html ?? '').replace(/<section class="secret"[^>]*>[\s\S]*?<\/section>/g, '');
+
+/**
+ * Pages an earlier version of the module wrote that hold GM-only material: a GM notes page, a GM-only entry's page,
+ * or a page with Foundry secret blocks in it. pages: [{ id, gm, ownership, content }].
+ * Returns { remove: [ids], update: [{ _id, 'text.content' }] }.
+ */
+export function strayGmPages(pages) {
+  const remove = [], update = [];
+  for (const p of pages || []) {
+    if (p.gm || p.ownership === 0) remove.push(p.id);
+    else if (/<section class="secret"/.test(p.content || '')) update.push({ _id: p.id, 'text.content': withoutSecretBlocks(p.content) });
+  }
+  return { remove, update };
+}
+
+/** An entry's connections, both ways, among the entries given: { entryId: [{ label, to, note, secret }] }. */
+function connections(enc, names) {
+  const types = new Map((enc.relation_types || []).filter(t => t.id !== null).map(t => [t.id, t]));
   const links = new Map();
   const add = (id, l) => { if (!links.has(id)) links.set(id, []); links.get(id).push(l); };
   for (const r of enc.relations || []) {
     const t = types.get(r.type_id);
     if (!t || !names.has(r.from_id) || !names.has(r.to_id)) continue;
-    add(r.from_id, { label: t.label, to: r.to_id, note: r.note, secret: r.is_secret });
-    add(r.to_id, { label: t.inverse_label || t.label, to: r.from_id, note: r.note, secret: r.is_secret });
+    add(r.from_id, { label: t.label, to: r.to_id, note: r.note, secret: !!r.is_secret });
+    add(r.to_id, { label: t.inverse_label || t.label, to: r.from_id, note: r.note, secret: !!r.is_secret });
   }
-  const secretIds = new Set(entries.filter(e => e.is_secret).map(e => e.id));
+  return links;
+}
+const aboutLine = e => [CATEGORIES[e.category], e.aliases?.length ? `Also called ${e.aliases.join(', ')}` : null].filter(Boolean);
+
+/**
+ * The Encyclopedia as the pages of one journal entry, a page per entry, holding only what every player may see:
+ * GM-only entries, GM notes, GM-only paragraphs and GM-only connections are left out of the world. The GM reads those
+ * in the Almanac window (gmView), fetched with their key and never stored.
+ *   enc       the API's `encyclopedia` answer ({ entries, relations, relation_types })
+ *   existing  the pages already there: [{ id, entryId, gm }] (from each page's flags)
+ *   newId     makes a Foundry document id
+ * Returns { create, update, remove }: page data to make (with _id), to change (with _id), and ids of pages to delete:
+ * those whose entry is gone or GM-only, and the GM notes pages earlier versions made. Pages keep their ids from one
+ * sync to the next, so links between them, and links to them from scenes, keep working.
+ */
+export function journalPages(enc, existing, newId) {
+  const entries = (enc.entries || []).filter(e => !e.is_secret);
+  const names = new Map(entries.map(e => [e.id, e.name]));
+  const have = new Map();
+  for (const p of existing || []) if (!p.gm) have.set(p.entryId, p.id);
+  const pageId = new Map(entries.map(e => [e.id, have.get(e.id) || newId()]));
+  const links = connections(enc, names);
   const linkList = ls => `<ul>${ls.map(l => `<li>${esc(l.label)} @UUID[.${pageId.get(l.to)}]{${esc(names.get(l.to)).replace(/[{}]/g, '')}}${has(l.note) ? `: ${esc(l.note)}` : ''}</li>`).join('')}</ul>`;
   const create = [], update = [], keep = new Set();
   let sort = 0;
-  const put = (id, isNew, data) => { keep.add(id); (isNew ? create : update).push({ _id: id, ...data }); };
   for (const e of entries) {
-    const about = [CATEGORIES[e.category], e.aliases?.length ? `Also called ${e.aliases.join(', ')}` : null].filter(Boolean);
-    const mine = links.get(e.id) || [];
-    // a connection that is GM-only, or leads to a GM-only entry, is shown on the GM's page: its link would name a page players can't open
-    const gmLink = l => l.secret || secretIds.has(l.to);
-    const open = e.is_secret ? mine : mine.filter(l => !gmLink(l)), hidden = e.is_secret ? [] : mine.filter(gmLink);
-    const html = [about.length ? `<p><em>${esc(about.join(' · '))}</em></p>` : '', asideToSecret(e.notes, newId),
+    const about = aboutLine(e);
+    const open = (links.get(e.id) || []).filter(l => !l.secret);
+    const html = [about.length ? `<p><em>${esc(about.join(' · '))}</em></p>` : '', withoutAsides(cleanHtml(e.notes)),
       open.length ? `<h2>Connections</h2>${linkList(open)}` : ''].filter(Boolean).join('\n');
-    put(pageId.get(e.id), !have.has(e.id), { name: e.name, type: 'text', title: { show: true, level: 1 }, text: { content: html, format: 1 }, sort: sort += 100000,
-      ownership: { default: e.is_secret ? 0 : -1 }, flags: { [ID]: { entryId: e.id, gm: false } } });
-    const gmHtml = [e.gm_notes || '', hidden.length ? `<h2>GM-only connections</h2>${linkList(hidden)}` : ''].filter(has).join('\n');
-    if (has(gmHtml)) {
-      const id = haveGm.get(e.id) || newId();
-      put(id, !haveGm.has(e.id), { name: `${e.name} (GM notes)`, type: 'text', title: { show: true, level: 1 }, text: { content: asideToSecret(gmHtml, newId), format: 1 }, sort: sort += 100000,
-        ownership: { default: 0 }, flags: { [ID]: { entryId: e.id, gm: true } } });
-    }
+    const id = pageId.get(e.id);
+    keep.add(id);
+    (have.has(e.id) ? update : create).push({ _id: id, name: e.name, type: 'text', title: { show: true, level: 1 }, text: { content: html, format: 1 }, sort: sort += 100000,
+      ownership: { default: -1 }, flags: { [ID]: { entryId: e.id, gm: false } } });
   }
   const remove = (existing || []).map(p => p.id).filter(id => !keep.has(id));
   return { create, update, remove };
+}
+
+/**
+ * One entry as the GM sees it, for the Almanac window: its notes with GM-only paragraphs kept (as <aside>), its GM
+ * notes and all its connections, cleaned like a journal page. Shown in the GM's own browser and never written into the
+ * world. null when the answer has no such entry.
+ */
+export function gmView(enc, entryId) {
+  const all = enc.entries || [], e = all.find(x => x.id === entryId);
+  if (!e) return null;
+  const names = new Map(all.map(x => [x.id, x.name]));
+  const ls = connections(enc, names).get(e.id) || [];
+  const about = aboutLine(e);
+  const html = [
+    e.is_secret ? '<p><strong>GM-only entry.</strong> Players don\'t see it, and it is not in the journal.</p>' : '',
+    about.length ? `<p><em>${esc(about.join(' · '))}</em></p>` : '',
+    cleanHtml(e.notes),
+    has(e.gm_notes) ? `<h2>GM notes</h2>${cleanHtml(e.gm_notes)}` : '',
+    ls.length ? `<h2>Connections</h2><ul>${ls.map(l => `<li>${esc(l.label)} ${esc(names.get(l.to))}${has(l.note) ? `: ${esc(l.note)}` : ''}${l.secret ? ' <em>(GM only)</em>' : ''}</li>`).join('')}</ul>` : '',
+  ].filter(Boolean).join('\n');
+  return { name: e.name, secret: !!e.is_secret, html };
 }
 
 /** Entries whose name or other names hold q, best first, for the window's lookup. */
